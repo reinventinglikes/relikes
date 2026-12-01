@@ -429,10 +429,12 @@ final class Plugin {
 			'userId'            => is_user_logged_in() ? 'wp-user-' . get_current_user_id() : null,
 			'documentVersion'   => 'wp-v1',
 			'labels'            => array(
-				'mine'    => __( 'My reactions', 'relikes' ),
-				'heatmap' => __( 'Heatmap', 'relikes' ),
-				'clear'   => __( 'Clear my reactions', 'relikes' ),
-				'status'  => __( 'Reaction sync status', 'relikes' ),
+				'mine'             => __( 'My reactions', 'relikes' ),
+				'heatmap'          => __( 'Heatmap', 'relikes' ),
+				'clear'            => __( 'Clear my reactions', 'relikes' ),
+				'status'           => __( 'Reaction sync status', 'relikes' ),
+				'restoreFailed'    => __( 'Could not load your saved reactions.', 'relikes' ),
+				'revisionConflict' => __( 'Saved reactions changed in another browser. This browser kept your unsaved changes.', 'relikes' ),
 			),
 		);
 		$config = apply_filters( 'relikes_wp_frontend_config', $config, $settings );

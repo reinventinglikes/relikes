@@ -32,9 +32,16 @@ final class Rest_Controller {
 			'relikes/v1',
 			'/reactions',
 			array(
-				'methods'             => \WP_REST_Server::EDITABLE,
-				'callback'            => array( $this, 'save_reactions' ),
-				'permission_callback' => '__return_true',
+				array(
+					'methods'             => \WP_REST_Server::EDITABLE,
+					'callback'            => array( $this, 'save_reactions' ),
+					'permission_callback' => '__return_true',
+				),
+				array(
+					'methods'             => \WP_REST_Server::READABLE,
+					'callback'            => array( $this, 'get_reactions' ),
+					'permission_callback' => 'is_user_logged_in',
+				),
 			)
 		);
 
@@ -115,13 +122,9 @@ final class Rest_Controller {
 			return $this->error( 429, 'rate_limited', __( 'Too many heatmap requests. Please try again later.', 'relikes' ) );
 		}
 
-		$document_id      = sanitize_text_field( (string) $request->get_param( 'documentId' ) );
-		$document_version = sanitize_text_field( (string) $request->get_param( 'documentVersion' ) );
-		if ( ! $document_id || 'wp-v1' !== $document_version ) {
-			return $this->error( 400, 'invalid_document', __( 'A valid document and version are required.', 'relikes' ) );
-		}
-		$scope = Plugin::instance()->document_scope( $document_id );
-		if ( is_wp_error( $scope ) ) return $this->from_error( $scope );
+		$document = $this->read_document( $request );
+		if ( is_wp_error( $document ) ) return $this->from_error( $document );
+		list( $document_id, $document_version ) = $document;
 
 		$excluded = '';
 		if ( filter_var( $request->get_param( 'excludeCurrentUser' ), FILTER_VALIDATE_BOOLEAN ) ) {
@@ -137,6 +140,38 @@ final class Rest_Controller {
 		return $rest;
 	}
 
+	public function get_reactions( \WP_REST_Request $request ) {
+		$document = $this->read_document( $request );
+		if ( is_wp_error( $document ) ) return $this->from_error( $document );
+		list( $document_id, $document_version ) = $document;
+
+		$subject  = $this->resolve_subject( $request, true );
+		$snapshot = $this->storage->get_snapshot( $document_id, $document_version, $subject['key'] );
+		if ( is_wp_error( $snapshot ) ) return $this->from_error( $snapshot );
+
+		$response = rest_ensure_response(
+			array(
+				'schema'          => 1,
+				'documentId'      => $document_id,
+				'documentVersion' => $document_version,
+			) + $snapshot
+		);
+		$response->header( 'Cache-Control', 'private, no-store' );
+		return $response;
+	}
+
+	private function read_document( \WP_REST_Request $request ) {
+		$document_id      = $request->get_param( 'documentId' );
+		$document_id      = is_string( $document_id ) ? sanitize_text_field( $document_id ) : '';
+		$document_version = $request->get_param( 'documentVersion' );
+		if ( ! $document_id || 'wp-v1' !== $document_version ) {
+			return new \WP_Error( 'invalid_document', __( 'A valid document and version are required.', 'relikes' ), array( 'status' => 400 ) );
+		}
+
+		$scope = Plugin::instance()->document_scope( $document_id );
+		return is_wp_error( $scope ) ? $scope : array( $document_id, $document_version );
+	}
+
 	private function validate_snapshot( $payload ) {
 		if ( ! is_array( $payload ) ) {
 			return new \WP_Error( 'invalid_json', __( 'A JSON reaction snapshot is required.', 'relikes' ), array( 'status' => 400 ) );
@@ -146,11 +181,15 @@ final class Rest_Controller {
 		$document_version = sanitize_text_field( (string) ( $payload['documentVersion'] ?? '' ) );
 		$content_length   = isset( $payload['contentLength'] ) ? absint( $payload['contentLength'] ) : 0;
 		$client_revision  = isset( $payload['clientRevision'] ) ? absint( $payload['clientRevision'] ) : 0;
+		$base_revision     = $payload['baseClientRevision'] ?? null;
 		$mutation_id      = sanitize_text_field( (string) ( $payload['mutationId'] ?? '' ) );
 
 		if ( 1 !== (int) ( $payload['schema'] ?? 0 ) || ! $document_id || ! $document_version ||
 			'wp-v1' !== $document_version || ! $content_length || $content_length > 2000000 ||
 			! $client_revision || ! preg_match( '/^[A-Za-z0-9._:-]{8,64}$/', $mutation_id ) ) {
+			return new \WP_Error( 'invalid_snapshot', __( 'The reaction snapshot is invalid.', 'relikes' ), array( 'status' => 400 ) );
+		}
+		if ( null !== $base_revision && ( ! is_int( $base_revision ) || $base_revision < 0 || $client_revision - 1 !== $base_revision ) ) {
 			return new \WP_Error( 'invalid_snapshot', __( 'The reaction snapshot is invalid.', 'relikes' ), array( 'status' => 400 ) );
 		}
 
@@ -188,13 +227,14 @@ final class Rest_Controller {
 		}
 
 		return array(
-			'schema'          => 1,
-			'documentId'      => $document_id,
-			'documentVersion' => $document_version,
-			'contentLength'   => $content_length,
-			'clientRevision'  => $client_revision,
-			'mutationId'      => $mutation_id,
-			'reactions'       => $reactions,
+			'schema'             => 1,
+			'documentId'         => $document_id,
+			'documentVersion'    => $document_version,
+			'contentLength'      => $content_length,
+			'clientRevision'     => $client_revision,
+			'baseClientRevision' => $base_revision,
+			'mutationId'         => $mutation_id,
+			'reactions'          => $reactions,
 		);
 	}
 

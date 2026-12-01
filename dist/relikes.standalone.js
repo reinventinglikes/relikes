@@ -1,5 +1,5 @@
 /*!
- * Clean Selection v1.1.1
+ * Clean Selection v1.1.2
  * Airbrush-style text selection for the web.
  *
  * Copyright (c) 2026 kotoverse
@@ -5317,7 +5317,7 @@
   // - createPopupShell(className): shadow-DOM host with shared popup theme styles only
   // - createDefaultPopupDom(className): built-in popup DOM, useful as a customization baseline
   CleanSelection.popupThemeTokens = POPUP_THEME_TOKENS;
-  CleanSelection.version = '1.1.1';
+  CleanSelection.version = '1.1.2';
   CleanSelection.touchEraseBarThemeTokens = TOUCH_ERASE_BAR_THEME;
   CleanSelection.touchEraseBarLayoutDefaults = TOUCH_ERASE_BAR_LAYOUT;
   CleanSelection.createPopupShell = createPopupShell;
@@ -5329,7 +5329,7 @@
 })()
 
 /*!
- * Re:Likes v1.1.1
+ * Re:Likes v1.1.2
  * Passage-level like and dislike reactions for the web.
  *
  * Copyright (c) 2026 kotoverse
@@ -8470,7 +8470,7 @@
   }
 
   window.Relikes = {
-    version: '1.1.1',
+    version: '1.1.2',
     attach,
     getOrCreateUserId,
     LocalReactionStore,

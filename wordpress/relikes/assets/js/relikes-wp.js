@@ -198,8 +198,12 @@
     record.ui.mine.setAttribute('aria-pressed', String(mode === 'mine'));
     record.ui.heatmap.setAttribute('aria-pressed', String(mode === 'heatmap'));
     record.ui.clear.disabled = !state.counts?.total;
-    const backendStatus = state.backend?.status || 'idle';
-    record.ui.status.textContent = `${config.labels.status}: ${backendStatus}`;
+    updateBackendStatus(record, state.backend);
+  }
+
+  function updateBackendStatus(record, backend) {
+    const message = backend?.error?.message || backend?.status || 'idle';
+    record.ui.status.textContent = `${config.labels.status}: ${message}`;
   }
 
   function touchBarOptions() {
@@ -242,12 +246,172 @@
     return sessionPromise;
   }
 
-  function attachSurface(surface) {
+  async function readPersonalSnapshot(backend) {
+    const url = new URL(backend.routes.reactions.url, backend.url);
+    url.searchParams.set('documentId', backend.documentId);
+    url.searchParams.set('documentVersion', backend.documentVersion);
+    const response = await window.fetch(url, {
+      headers: { Accept: 'application/json', ...backend.headers },
+      credentials: backend.credentials,
+      cache: 'no-store',
+      signal: window.AbortSignal?.timeout?.(6000)
+    });
+    const snapshot = await response.json();
+    if (!response.ok || snapshot?.schema !== 1 || snapshot.documentId !== backend.documentId ||
+        snapshot.documentVersion !== backend.documentVersion || !Number.isSafeInteger(snapshot.clientRevision) ||
+        snapshot.clientRevision < 0 || !Number.isSafeInteger(snapshot.contentLength) ||
+        snapshot.contentLength < 0 || !Array.isArray(snapshot.reactions)) {
+      throw new Error(config.labels.restoreFailed || 'Could not load your saved reactions.');
+    }
+    return snapshot;
+  }
+
+  function snapshotFits(snapshot, contentLength) {
+    return !snapshot.reactions.length || snapshot.contentLength === contentLength;
+  }
+
+  function restorePersonalReactions(instance, snapshot) {
+    const { docId, userId } = instance.opts;
+    const restored = [];
+    for (const { kind, runs } of snapshot.reactions) {
+      if ((kind !== 'like' && kind !== 'dislike') || !Array.isArray(runs)) return false;
+      for (const { start, end } of runs) {
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start) return false;
+        const anchor = Relikes.createAnchorFromOffsets(start, end, instance.index);
+        if (!anchor || anchor.start !== start || anchor.end !== end) return false;
+        restored.push({
+          id: `wp-restored-${userId}-${kind}-${start}-${end}`,
+          docId, userId, kind, anchor, text: anchor.exact
+        });
+      }
+    }
+    const keep = instance.store.read().reactions
+      .filter(reaction => reaction.docId !== docId || reaction.userId !== userId);
+    instance.store.write({ reactions: [...keep, ...restored] });
+    instance.refresh();
+    return true;
+  }
+
+  function reactionConflict() {
+    const error = new Error(config.labels.revisionConflict || 'Saved reactions have changed in another browser.');
+    error.code = 'stale_client_revision';
+    error.status = 409;
+    return error;
+  }
+
+  function hasLocalStore(storageKey) {
+    try {
+      return window.localStorage.getItem(storageKey) !== null;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function startPersonalSync(instance, backend, initialSnapshot) {
+    let remote = initialSnapshot;
+    let acknowledged;
+    // Initialize the bundled sync client after its local store has a confirmed baseline.
+    const sync = new Relikes.RelikesBackendSync(instance, {
+      ...backend,
+      fetch: window.fetch.bind(window),
+      saveDebounceMs: 1200,
+      minWriteIntervalMs: 5000,
+      retryBaseMs: 5000,
+      retryMaxMs: 60000,
+      async request(context) {
+        if (context.operation !== 'reactions') return sharedBackendRequest(context);
+
+        remote ||= await readPersonalSnapshot(backend);
+        const { reactions, contentLength } = context.body;
+        if (!snapshotFits(remote, contentLength)) throw reactionConflict();
+
+        const fingerprint = JSON.stringify(reactions);
+        const savedFingerprint = JSON.stringify(remote.reactions);
+        if (fingerprint === savedFingerprint) {
+          acknowledged = savedFingerprint;
+          return { ok: true, clientRevision: remote.clientRevision };
+        }
+        if (savedFingerprint !== acknowledged) throw reactionConflict();
+
+        const baseClientRevision = remote.clientRevision;
+        const clientRevision = baseClientRevision + 1;
+        context.init.body = JSON.stringify({ ...context.body, baseClientRevision, clientRevision });
+        const response = await context.defaultRequest();
+        if (response.status === 409) {
+          // A previous write may have committed even if the browser lost its response.
+          remote = await readPersonalSnapshot(backend);
+          if (!snapshotFits(remote, contentLength) || JSON.stringify(remote.reactions) !== fingerprint) {
+            throw reactionConflict();
+          }
+          acknowledged = fingerprint;
+          return { ok: true, clientRevision: remote.clientRevision };
+        }
+
+        const data = await sync.api.parseResponse(response);
+        if (!data?.ok || data.clientRevision !== clientRevision) {
+          throw new Error(config.labels.restoreFailed || 'Could not verify your saved reactions.');
+        }
+        remote = { ...remote, reactions, contentLength, clientRevision };
+        acknowledged = fingerprint;
+        return data;
+      }
+    });
+    instance.backend = sync;
+    sync.api.getState();
+    const state = sync.api.currentState;
+    acknowledged = state.acknowledgedFingerprint ?? '[]';
+
+    const local = sync.getSnapshot();
+    const localFingerprint = JSON.stringify(local.reactions);
+    const hasDraft = localFingerprint !== acknowledged &&
+      (local.reactions.length > 0 || hasLocalStore(instance.opts.storageKey));
+    if (remote && snapshotFits(remote, local.contentLength)) {
+      const savedFingerprint = JSON.stringify(remote.reactions);
+      if (localFingerprint === savedFingerprint ||
+          (!hasDraft && restorePersonalReactions(instance, remote)) ||
+          savedFingerprint === acknowledged) {
+        acknowledged = savedFingerprint;
+        state.clientRevision = remote.clientRevision;
+        state.acknowledgedFingerprint = savedFingerprint;
+        sync.api.persistState();
+      }
+    }
+    sync.start();
+  }
+
+  async function attachSurface(surface) {
     const element = surface.element;
     if (!element.isConnected || instances.has(element)) {
       pending.delete(element);
       if (!instances.has(element)) releaseClaim(element);
       return;
+    }
+
+    const backend = {
+      url: config.restUrl,
+      documentId: surface.documentId,
+      documentVersion: config.documentVersion,
+      userId: config.userId,
+      routes: {
+        session: { url: config.restRoutes?.session || 'session', method: 'POST' },
+        reactions: { url: config.restRoutes?.reactions || 'reactions', method: 'PUT' },
+        heatmap: { url: config.restRoutes?.heatmap || 'heatmap', method: 'GET' }
+      },
+      headers: config.nonce ? { 'X-WP-Nonce': config.nonce } : {},
+      credentials: 'same-origin',
+      request: sharedBackendRequest
+    };
+    const recover = Boolean(config.userId && config.nonce && config.restRoutes?.reactions);
+    let snapshot = null;
+    if (recover) {
+      try {
+        backend.url = new URL(backend.url, document.baseURI).href;
+        snapshot = await readPersonalSnapshot(backend);
+      } catch (error) {
+        // Keep the browser's draft usable during a failed read. A write still needs a current snapshot.
+        console.warn('Re:Likes could not load saved WordPress reactions.', error);
+      }
+      if (destroyed || pending.get(element) !== surface || !element.isConnected) return;
     }
 
     const ui = makeTools();
@@ -257,7 +421,6 @@
 
     const record = { surface, ui, instance: null };
     const versionScope = contentHash(element);
-    const headers = config.nonce ? { 'X-WP-Nonce': config.nonce } : {};
     let instance;
     try {
       instance = Relikes.attach(element, {
@@ -280,28 +443,17 @@
           { selector: 'button, input, textarea, select, summary, [contenteditable="true"]', behavior: 'native' },
           { selector: 'a[href]', behavior: 'tap-native-drag-select' }
         ],
-        backend: {
-          url: config.restUrl,
-          documentId: surface.documentId,
-          documentVersion: config.documentVersion,
-          userId: config.userId,
-          routes: {
-            session: { url: config.restRoutes?.session || 'session', method: 'POST' },
-            reactions: { url: config.restRoutes?.reactions || 'reactions', method: 'PUT' },
-            heatmap: { url: config.restRoutes?.heatmap || 'heatmap', method: 'GET' }
-          },
-          headers,
-          credentials: 'same-origin',
-          request: sharedBackendRequest
-        },
+        backend: recover ? null : backend,
         onChange(state) {
           updateTools(record, state);
         },
         onBackendChange(state) {
-          record.ui.status.textContent = `${config.labels.status}: ${state.backend?.status || 'idle'}`;
+          updateBackendStatus(record, state.backend);
         }
       });
+      if (recover) startPersonalSync(instance, backend, snapshot);
     } catch (error) {
+      instance?.destroy();
       ui.tools.remove();
       delete element.dataset.relikesWpAttached;
       pending.delete(element);

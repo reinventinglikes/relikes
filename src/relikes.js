@@ -1,5 +1,5 @@
 /*!
- * Re:Likes v1.1.1
+ * Re:Likes v1.1.2
  * Passage-level like and dislike reactions for the web.
  *
  * Copyright (c) 2026 kotoverse
@@ -3140,7 +3140,7 @@
   }
 
   window.Relikes = {
-    version: '1.1.1',
+    version: '1.1.2',
     attach,
     getOrCreateUserId,
     LocalReactionStore,

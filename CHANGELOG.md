@@ -5,6 +5,11 @@
 
 This project follows [Semantic Versioning](https://semver.org/). Dates use ISO 8601.
 
+## [1.1.2] - 2026-12-01
+
+- Restored signed-in readers' saved reactions across browsers and prevented stale drafts from overwriting newer snapshots.
+- Updated the pinned Clean Selection dependency to 1.1.2 and WordPress compatibility metadata through 7.2.
+
 ## [1.1.1] - 2026-09-07
 
 - Used indexed searches for reaction ranges built from ordered text fragments, retaining the general fallback for caller-supplied arrays.
@@ -33,3 +38,4 @@ This project follows [Semantic Versioning](https://semver.org/). Dates use ISO 8
 [1.1.0]: https://github.com/reinventinglikes/relikes/releases/tag/v1.1.0
 
 [1.1.1]: https://github.com/reinventinglikes/relikes/releases/tag/v1.1.1
+[1.1.2]: https://github.com/reinventinglikes/relikes/releases/tag/v1.1.2

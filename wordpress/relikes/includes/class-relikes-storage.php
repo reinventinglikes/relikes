@@ -103,9 +103,15 @@ final class Storage {
 			return new \WP_Error( 'storage_failure', __( 'Re:Likes could not initialize this document.', 'relikes' ), array( 'status' => 500 ) );
 		}
 
-		$this->wpdb->query( 'START TRANSACTION' );
-
 		try {
+			if ( false === $this->wpdb->query( 'START TRANSACTION' ) ) {
+				throw new \RuntimeException( 'Could not start the Re:Likes transaction.' );
+			}
+			// A second browser must check its revision after the first write commits.
+			$document = $this->get_document( $snapshot['documentId'], $snapshot['documentVersion'], true );
+			if ( ! $document ) {
+				throw new \RuntimeException( 'Could not lock the Re:Likes document.' );
+			}
 			$stored_subject = $this->get_subject( (int) $document->id, $subject['key'] );
 
 			if ( $stored_subject && hash_equals( (string) $stored_subject->mutation_id, $snapshot['mutationId'] ) ) {
@@ -117,12 +123,14 @@ final class Storage {
 				);
 			}
 
-			if ( $stored_subject && $snapshot['clientRevision'] <= (int) $stored_subject->client_revision ) {
+			$stored_revision = $stored_subject ? (int) $stored_subject->client_revision : 0;
+			$base_revision   = $snapshot['baseClientRevision'] ?? null;
+			if ( ( null !== $base_revision && $base_revision !== $stored_revision ) || $snapshot['clientRevision'] <= $stored_revision ) {
 				$this->wpdb->query( 'ROLLBACK' );
 				return new \WP_Error(
 					'stale_client_revision',
 					__( 'The client revision is older than the stored snapshot.', 'relikes' ),
-					array( 'status' => 409, 'storedClientRevision' => (int) $stored_subject->client_revision )
+					array( 'status' => 409, 'storedClientRevision' => $stored_revision )
 				);
 			}
 
@@ -187,7 +195,9 @@ final class Storage {
 			if ( false === $updated ) {
 				throw new \RuntimeException( 'Could not update the Re:Likes document.' );
 			}
-			$this->wpdb->query( 'COMMIT' );
+			if ( false === $this->wpdb->query( 'COMMIT' ) ) {
+				throw new \RuntimeException( 'Could not commit the Re:Likes reaction.' );
+			}
 
 			return array(
 				'serverRevision' => $server_revision,
@@ -198,6 +208,49 @@ final class Storage {
 			$this->wpdb->query( 'ROLLBACK' );
 			return new \WP_Error( 'storage_failure', __( 'Re:Likes could not save this reaction.', 'relikes' ), array( 'status' => 500 ) );
 		}
+	}
+
+	public function get_snapshot( $document_key, $document_version, $subject_key ) {
+		$wpdb = $this->wpdb;
+		// Read the subject revision and its ranges from the same database snapshot.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT d.content_length, s.client_revision, r.kind, r.start_offset, r.end_offset
+				FROM %i AS d
+				INNER JOIN %i AS s ON s.document_id = d.id AND s.subject_key = %s
+				LEFT JOIN %i AS r ON r.subject_id = s.id
+				WHERE d.document_hash = %s
+				ORDER BY r.start_offset, r.end_offset',
+				$this->documents,
+				$this->subjects,
+				$subject_key,
+				$this->runs,
+				hash( 'sha256', $document_key . "\n" . $document_version )
+			)
+		);
+		if ( $wpdb->last_error ) {
+			return new \WP_Error( 'storage_failure', __( 'Re:Likes could not load your saved reactions.', 'relikes' ), array( 'status' => 500 ) );
+		}
+
+		$runs = array( 'like' => array(), 'dislike' => array() );
+		foreach ( $rows as $row ) {
+			if ( isset( $row->kind, $runs[ $row->kind ] ) ) {
+				$runs[ $row->kind ][] = array( 'start' => (int) $row->start_offset, 'end' => (int) $row->end_offset );
+			}
+		}
+		$reactions = array();
+		foreach ( $runs as $kind => $ranges ) {
+			if ( $ranges ) {
+				$reactions[] = array( 'kind' => $kind, 'runs' => $ranges );
+			}
+		}
+
+		return array(
+			'contentLength'  => (int) ( $rows[0]->content_length ?? 0 ),
+			'clientRevision' => (int) ( $rows[0]->client_revision ?? 0 ),
+			'reactions'      => $reactions,
+		);
 	}
 
 	public function heatmap( $document_key, $document_version, $excluded_subject_key = '', $max_steps = 100 ) {
@@ -460,13 +513,14 @@ final class Storage {
 		return $this->get_document( $key, $version );
 	}
 
-	private function get_document( $key, $version ) {
+	private function get_document( $key, $version, $for_update = false ) {
 		$wpdb = $this->wpdb;
 		$hash = hash( 'sha256', $key . "\n" . $version );
+		$sql  = $for_update ? 'SELECT * FROM %i WHERE document_hash = %s FOR UPDATE' : 'SELECT * FROM %i WHERE document_hash = %s';
 		// This transaction-sensitive lookup must read the current custom-table state.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		return $wpdb->get_row(
-			$wpdb->prepare( 'SELECT * FROM %i WHERE document_hash = %s', $this->documents, $hash )
+			$wpdb->prepare( $sql, $this->documents, $hash )
 		);
 	}
 
